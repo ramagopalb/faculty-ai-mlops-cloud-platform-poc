@@ -1,0 +1,45 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfplan
+.terraform.lock.hcl
+terraform.tfvars
+override.tf
+override.tf.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+bandit-report.json
+
+# Kubeflow / MLflow
+mlflow.db
+mlruns/
+*.yaml.bak
+
+# Compiled pipelines
+*_pipeline.yaml
+
+# Secrets / credentials
+*.pem
+*.key
+kubeconfig
+.env
+secrets.yaml
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db

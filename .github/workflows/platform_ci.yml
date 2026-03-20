@@ -1,0 +1,262 @@
+name: Faculty AI MLOps Platform CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * *"  # Daily drift detection at 06:00 UTC
+
+env:
+  TF_VERSION: "1.7.0"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Terraform Security Scan
+  # ─────────────────────────────────────────────
+  terraform-security:
+    name: Terraform Security (tfsec + checkov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Format Check
+        run: terraform fmt -check -recursive terraform/
+
+      - name: tfsec — Azure AKS module
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: terraform/modules/azure-aks
+          soft_fail: false
+
+      - name: tfsec — AWS EKS module
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: terraform/modules/aws-eks
+          soft_fail: false
+
+      - name: Checkov — IaC policy compliance
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: terraform/
+          framework: terraform
+          skip_check: CKV_AZURE_141,CKV_AWS_79  # Known accepted risks — documented in security-exceptions.md
+          output_format: sarif
+          output_file_path: checkov-results.sarif
+
+      - name: Upload Checkov SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: checkov-results.sarif
+
+  # ─────────────────────────────────────────────
+  # Terraform Plan (Azure)
+  # ─────────────────────────────────────────────
+  terraform-plan-azure:
+    name: Terraform Plan — Azure AKS
+    runs-on: ubuntu-latest
+    needs: terraform-security
+    environment: staging
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init — Azure module
+        run: terraform init
+        working-directory: terraform/modules/azure-aks
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: terraform/modules/azure-aks
+
+      - name: Terraform Plan — client-a prod
+        run: |
+          cd terraform/environments/client-a
+          terraform init -backend=false
+          terraform plan -target=module.azure_aks -out=azure-plan.tfplan
+        env:
+          TF_VAR_client_name: clienta
+          TF_VAR_env: staging
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: azure-plan
+          path: terraform/environments/client-a/azure-plan.tfplan
+
+  # ─────────────────────────────────────────────
+  # Terraform Plan (AWS)
+  # ─────────────────────────────────────────────
+  terraform-plan-aws:
+    name: Terraform Plan — AWS EKS
+    runs-on: ubuntu-latest
+    needs: terraform-security
+    environment: staging
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: eu-west-2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init — AWS module
+        run: terraform init
+        working-directory: terraform/modules/aws-eks
+
+      - name: Terraform Validate
+        run: terraform validate
+        working-directory: terraform/modules/aws-eks
+
+      - name: Terraform Plan — client-a prod
+        run: |
+          cd terraform/environments/client-a
+          terraform init -backend=false
+          terraform plan -target=module.aws_eks -out=aws-plan.tfplan
+        env:
+          TF_VAR_client_name: clienta
+          TF_VAR_env: staging
+
+  # ─────────────────────────────────────────────
+  # Python / MLOps Pipeline Tests
+  # ─────────────────────────────────────────────
+  mlops-tests:
+    name: MLOps Pipeline Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          pip install kfp==2.7.0 mlflow scikit-learn pandas bandit
+
+      - name: Bandit — Python security scan
+        run: |
+          bandit -r mlops/ -ll --format json -o bandit-report.json || true
+          python -c "
+          import json
+          with open('bandit-report.json') as f:
+              r = json.load(f)
+          high = [i for i in r.get('results', []) if i['issue_severity'] == 'HIGH']
+          if high:
+              print(f'FAIL: {len(high)} HIGH severity issues found')
+              exit(1)
+          print(f'PASS: No HIGH severity issues')
+          "
+
+      - name: Compile Kubeflow Pipeline
+        run: |
+          python mlops/sample_pipeline.py --compile-only --output /tmp/pipeline.yaml
+          echo "Pipeline compiled successfully"
+          head -20 /tmp/pipeline.yaml
+
+      - name: Validate pipeline YAML
+        run: |
+          python -c "
+          import yaml
+          with open('/tmp/pipeline.yaml') as f:
+              p = yaml.safe_load(f)
+          assert 'components' in p or 'pipelineInfo' in p, 'Invalid KFP v2 pipeline YAML'
+          print(f'Pipeline components: {list(p.get(\"components\", {}).keys())[:5]}')
+          print('Pipeline YAML validation PASSED')
+          "
+
+  # ─────────────────────────────────────────────
+  # ArgoCD Manifest Validation
+  # ─────────────────────────────────────────────
+  argocd-validate:
+    name: ArgoCD Manifest Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kubeconform
+        run: |
+          curl -sLo /tmp/kubeconform.tar.gz \
+            https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz
+          tar -xzf /tmp/kubeconform.tar.gz -C /usr/local/bin/
+
+      - name: Validate ArgoCD manifests
+        run: |
+          kubeconform \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            -ignore-missing-schemas \
+            -summary \
+            argocd/application.yaml
+
+  # ─────────────────────────────────────────────
+  # Daily Drift Detection (scheduled only)
+  # ─────────────────────────────────────────────
+  drift-detection:
+    name: Terraform Drift Detection
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+    environment: prod
+    env:
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: eu-west-2
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Drift Detection — client-a prod
+        id: drift
+        run: |
+          cd terraform/environments/client-a
+          terraform init
+          terraform plan -detailed-exitcode -out=drift-check.tfplan 2>&1 | tee drift-output.txt
+          EXIT_CODE=${PIPESTATUS[0]}
+          if [ $EXIT_CODE -eq 2 ]; then
+            echo "drift_detected=true" >> $GITHUB_OUTPUT
+            echo "DRIFT DETECTED — infrastructure has changed outside Terraform"
+            cat drift-output.txt
+          elif [ $EXIT_CODE -eq 0 ]; then
+            echo "drift_detected=false" >> $GITHUB_OUTPUT
+            echo "No drift detected — infrastructure matches Terraform state"
+          else
+            echo "Terraform plan failed — check credentials and state"
+            exit 1
+          fi
+
+      - name: Alert on drift
+        if: steps.drift.outputs.drift_detected == 'true'
+        run: |
+          echo "::warning::Terraform drift detected in client-a prod! Review the plan output above."
+          # In production: POST to Slack/PagerDuty webhook

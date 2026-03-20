@@ -1,0 +1,201 @@
+# Faculty AI MLOps Platform — ArgoCD GitOps Applications
+# Manages the full ML platform stack across Azure AKS and AWS EKS
+
+---
+# ArgoCD Project — scopes access to Faculty AI platform repos
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: faculty-ai-platform
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  description: Faculty AI MLOps Platform — client infrastructure and ML tooling
+  sourceRepos:
+    - "https://github.com/ramagopalb/faculty-ai-mlops-cloud-platform-poc"
+    - "https://charts.kubeflow.org"
+    - "https://charts.bitnami.com/bitnami"
+  destinations:
+    - namespace: "*"
+      server: https://kubernetes.default.svc
+  clusterResourceWhitelist:
+    - group: "*"
+      kind: "*"
+  namespaceResourceWhitelist:
+    - group: "*"
+      kind: "*"
+  roles:
+    - name: platform-engineers
+      policies:
+        - "p, proj:faculty-ai-platform:platform-engineers, applications, *, faculty-ai-platform/*, allow"
+    - name: data-scientists
+      policies:
+        - "p, proj:faculty-ai-platform:data-scientists, applications, get, faculty-ai-platform/*, allow"
+        - "p, proj:faculty-ai-platform:data-scientists, applications, sync, faculty-ai-platform/mlops-*, allow"
+
+---
+# Kubeflow Pipelines — ML workflow orchestration
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kubeflow-pipelines
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: faculty-ai-platform
+    component: mlops
+spec:
+  project: faculty-ai-platform
+  source:
+    repoURL: https://github.com/ramagopalb/faculty-ai-mlops-cloud-platform-poc
+    targetRevision: HEAD
+    path: mlops/manifests/kubeflow
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kubeflow
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+    retry:
+      limit: 3
+      backoff:
+        duration: 10s
+        factor: 2
+        maxDuration: 3m
+
+---
+# MLflow Tracking Server
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mlflow-tracking
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: faculty-ai-platform
+    component: mlops
+spec:
+  project: faculty-ai-platform
+  source:
+    repoURL: https://github.com/ramagopalb/faculty-ai-mlops-cloud-platform-poc
+    targetRevision: HEAD
+    path: mlops/manifests/mlflow
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: kubeflow
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+
+---
+# Platform Monitoring — Prometheus + Grafana stack
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: platform-monitoring
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: faculty-ai-platform
+    component: observability
+spec:
+  project: faculty-ai-platform
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: "57.*"
+    helm:
+      releaseName: kube-prometheus-stack
+      values: |
+        grafana:
+          enabled: true
+          adminPassword: "change-me-in-prod"
+          dashboardProviders:
+            dashboardproviders.yaml:
+              apiVersion: 1
+              providers:
+              - name: faculty-ai
+                orgId: 1
+                folder: "Faculty AI MLOps"
+                type: file
+                options:
+                  path: /var/lib/grafana/dashboards/faculty-ai
+        prometheus:
+          prometheusSpec:
+            retention: 30d
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: managed-premium
+                  resources:
+                    requests:
+                      storage: 50Gi
+        alertmanager:
+          enabled: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: false  # Don't auto-prune monitoring — human review before removal
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
+
+---
+# ApplicationSet — multi-client model serving deployments
+# Generates one Application per client from a config map
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: ml-model-serving
+  namespace: argocd
+spec:
+  generators:
+    - list:
+        elements:
+          - client: client-a
+            namespace: ml-client-a
+            model: fraud-detection-v2
+            replicas: "3"
+          - client: client-b
+            namespace: ml-client-b
+            model: demand-forecast-v1
+            replicas: "2"
+  template:
+    metadata:
+      name: "ml-serving-{{client}}"
+      labels:
+        app.kubernetes.io/part-of: faculty-ai-platform
+        client: "{{client}}"
+    spec:
+      project: faculty-ai-platform
+      source:
+        repoURL: https://github.com/ramagopalb/faculty-ai-mlops-cloud-platform-poc
+        targetRevision: HEAD
+        path: mlops/manifests/model-serving
+        helm:
+          parameters:
+            - name: client
+              value: "{{client}}"
+            - name: namespace
+              value: "{{namespace}}"
+            - name: model
+              value: "{{model}}"
+            - name: replicas
+              value: "{{replicas}}"
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: "{{namespace}}"
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - CreateNamespace=true
